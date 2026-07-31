@@ -24,6 +24,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("bili_monitor.cli")
 console = Console()
+_MIN_INTERVAL = Settings.get_instance().min_interval
 
 app = typer.Typer(
     name="bili-monitor",
@@ -82,7 +83,7 @@ def create(
         900,
         "--interval",
         "-i",
-        min=60,
+        min=_MIN_INTERVAL,
         help="记录间隔（秒），大于3600时会二次确认",
     ),
     inactive: bool = typer.Option(
@@ -188,7 +189,11 @@ async def _cmd_snap(bvid_or_name: Optional[str], all_tasks: bool) -> None:
             targets = [(row["id"], row["bvid"])]
 
         for video_id, bvid in targets:
-            data = await api.fetch_record_data(bvid)
+            try:
+                data = await api.fetch_record_data(bvid)
+            except ValueError as e:
+                console.print(f"[red]✗[/] [bold]{bvid}[/] 获取失败: {e}")
+                continue
             now = datetime.now()
             await db.insert_record(video_id, now, data)
             console.print(
@@ -296,8 +301,10 @@ async def _cmd_stop(bvid_or_name: Optional[str], all: bool) -> None:
     mgr = DaemonManager()
 
     if all:
-        mgr.stop()
-        console.print("[green]✓[/] 守护进程已停止 [dim](任务活跃状态保持不变)[/]")
+        if mgr.stop():
+            console.print("[green]✓[/] 守护进程已停止 [dim](任务活跃状态保持不变)[/]")
+        else:
+            console.print("[red]✗[/] 守护进程未能停止，PID 文件已保留")
         return
 
     db, api = await _init()
@@ -314,11 +321,14 @@ async def _cmd_stop(bvid_or_name: Optional[str], all: bool) -> None:
         mgr.reload()
         active_left = await db.count_active()
         if active_left == 0:
-            mgr.stop()
-            console.print(
-                f"[green]✓[/] 已停用 [bold]{row['name']}[/]，"
-                "[dim]无活跃任务，守护进程已停止[/]"
-            )
+            if mgr.stop():
+                console.print(
+                    f"[green]✓[/] 已停用 [bold]{row['name']}[/]，"
+                    "[dim]无活跃任务，守护进程已停止[/]"
+                )
+            else:
+                console.print(f"[green]✓[/] 已停用 [bold]{row['name']}[/]")
+                console.print("[red]✗[/] 守护进程未能停止，PID 文件已保留")
         else:
             console.print(f"[green]✓[/] 已停用 [bold]{row['name']}[/]")
     finally:
@@ -336,7 +346,7 @@ def update(
         None,
         "--interval",
         "-i",
-        min=30,
+        min=_MIN_INTERVAL,
         help="新记录间隔（秒），大于3600时会二次确认",
     ),
     refresh_meta: bool = typer.Option(
@@ -656,7 +666,15 @@ async def _cmd_viz(
                         )
                         for a_fut in done:
                             t = aio_futs[a_fut]
-                            paths = a_fut.result()
+                            try:
+                                paths = a_fut.result()
+                            except ImportError as e:
+                                console.print(f"[red]✗[/] {e}")
+                                raise typer.Exit(1)
+                            except Exception as e:
+                                logger.exception("生成 %s 图表时异常", t.name)
+                                console.print(f"[red]✗[/] {t.name} 生成失败: {e}")
+                                continue
                             if paths:
                                 console.print(
                                     f"[green]✓[/] {t.name} · {len(paths)} 张图表 "

@@ -305,12 +305,6 @@ class Database:
         )
         await self._commit()
 
-    async def delete_interval(self, video_id: int) -> None:
-        await self._execute(
-            "DELETE FROM task_intervals WHERE video_id = ?",
-            (video_id,),
-        )
-
     # ── Import helpers ───────────────────────────────────────────
 
     async def record_exists(

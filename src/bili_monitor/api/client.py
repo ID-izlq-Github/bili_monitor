@@ -153,10 +153,9 @@ class BiliAPIClient:
                 )
                 await asyncio.sleep(2 ** attempt)
 
-        logger.warning("[%s] 连续 3 次获取失败，写入 -1", bvid)
-        return RecordData(
-            views=-1, likes=-1, coins=-1, favorites=-1,
-            danmaku=-1, online=-1, shares=-1, rank=-1, reply=-1, his_rank=-1,
+        logger.warning("[%s] 连续 3 次获取失败，本次记录被跳过", bvid)
+        raise ValueError(
+            f"[{bvid}] 连续 3 次获取数据失败，跳过本次记录"
         )
 
     async def _fetch_info(self, bvid: str) -> dict:

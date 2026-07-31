@@ -14,7 +14,7 @@ class Settings:
     image_dir: Path = field(default_factory=lambda: Path.cwd() / "output" / "image")
     export_dir: Path = field(default_factory=lambda: Path.cwd() / "output" / "export")
 
-    min_interval: int = 30
+    min_interval: int = 60
     default_interval: int = 900
     max_db_size_mb: int = 30
     max_record_days: int = 180

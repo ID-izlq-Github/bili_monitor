@@ -30,6 +30,7 @@ class TaskInfo:
     interval: int
     next_run: datetime
     active: bool = True
+    failures: int = 0
 
 
 class Scheduler:
@@ -79,14 +80,6 @@ class Scheduler:
         )
         self._tasks[bvid] = task
         logger.info("已激活 [%s] %s (间隔 %ds)", bvid, meta.title, interval)
-        return task
-
-    async def deactivate_task(self, bvid: str) -> Optional[TaskInfo]:
-        task = self._tasks.pop(bvid, None)
-        row = await self._db.find_video(bvid)
-        if row:
-            await self._db.set_video_active(row["id"], False)
-            await self._db.delete_interval(row["id"])
         return task
 
     async def update_task(
@@ -188,11 +181,28 @@ class Scheduler:
                 await self._execute_task(task)
             except Exception:
                 logger.exception("执行任务 %s 时异常", task.bvid)
+                task.next_run = datetime.now() + timedelta(
+                    seconds=max(task.interval, 60)
+                )
 
     async def _execute_task(self, task: TaskInfo) -> None:
-        data = await self._api.fetch_record_data(task.bvid)
         now = datetime.now()
-        await self._db.insert_record(task.video_id, now, data)
+        try:
+            data = await self._api.fetch_record_data(task.bvid)
+        except ValueError as e:
+            task.failures += 1
+            delay = min(task.interval, 60 * 2 ** (task.failures - 1))
+            task.next_run = now + timedelta(seconds=delay)
+            logger.warning(
+                "[%s] 获取数据失败（连续 %d 次），%ds 后重试: %s",
+                task.bvid, task.failures, delay, e,
+            )
+            return
+        task.failures = 0
+        try:
+            await self._db.insert_record(task.video_id, now, data)
+        except Exception:
+            logger.exception("[%s] 写入记录失败", task.bvid)
         task.next_run = now + timedelta(seconds=task.interval)
         logger.info(
             "[%s] %s ✓ %s播放 %s赞 %s币 %s收藏",
