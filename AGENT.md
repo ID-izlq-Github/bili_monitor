@@ -7,9 +7,9 @@ Bilibili 视频数据监控 CLI 工具。多视频并发监控（序列化请求
 ## 架构概览
 
 ```
-┌─────────────┐  typer CLI（12 子命令, 内置 --install-completion）
-│   cli.py    │  create / delete / start / stop / update / show
-└──────┬──────┘  export / import / viz / status
+┌─────────────┐  typer CLI（11 子命令）
+│   cli.py    │  create / snap / delete / start / stop / update
+└──────┬──────┘  show / export / import / viz / status
        │
        ▼
 ┌──────────────┐  SIGUSR1 实时 reload
@@ -21,7 +21,7 @@ Bilibili 视频数据监控 CLI 工具。多视频并发监控（序列化请求
        ├──▶ db/database.py  ──▶ sqlite3 (WAL, 别名查询, 迁移)
        ├──▶ data_import/    ──▶ csv/json 导入
        ├──▶ export/         ──▶ csv/json 导出
-        └──▶ viz/            ──▶ matplotlib → output/image/  (可选依赖)
+       └──▶ viz/            ──▶ matplotlib → output/image/  (可选依赖)
 ```
 
 ## 目录结构
@@ -32,7 +32,7 @@ bilibili_record/
 │   └── bili_monitor/
 │       ├── __init__.py
 │       ├── __main__.py              # python -m bili_monitor
-│   ├── cli.py                   # typer CLI 入口（11 子命令）
+│       ├── cli.py                   # typer CLI 入口（11 子命令）
 │       ├── config.py                # 全局配置、常量
 │       ├── api/
 │       │   ├── __init__.py
@@ -123,18 +123,19 @@ CREATE INDEX idx_records_video_time ON records(video_id, timestamp);
 - `snap [bvid/name] [--all]`：立即记录一次数据（不经过调度器）
 - `delete <bvid/name>`：彻底删除视频及所有记录
 - `start [bvid/name] [--all]`：激活任务 / 启动 daemon
-- `stop [bvid/name] [--all]`：停用任务 / 关 daemon
+- `stop [bvid/name] [--all]`：停用任务 / 关 daemon（停用只改 active，保留自定义间隔）
 - `update <bvid/name> [--name X] [--interval N] [--refresh-meta]`：修改别名/间隔，或刷新标题/UP主/时长/分区等元数据
 - `show <bvid/name> [--last N]`：查看最近记录（含评论、历史最高排名列）
 - `export <bvid/name> [--format csv|json] [--output PATH] [-a/-A]`：导出数据（含视频元数据）；`-a` 所有活跃任务，`-A` 所有任务
 - `import <file> --bvid <BV> [--format] [--dry-run] [--overwrite]`：导入 CSV/JSON 数据
-- `viz <bvid/name> [--weights FILE] [--output DIR] [-a/-A] [--raw] [--parallel/--no-parallel]`：生成可视化报告；`-a` 所有活跃，`-A` 所有，`--raw` 不过滤异常，`--parallel` 并行（≥3 个自动启用）
+- `viz <bvid/name> [--weights FILE] [--output DIR] [-a/-A] [--raw] [--parallel/--no-parallel]`：生成可视化报告；`-a` 所有活跃，`-A` 所有，`--raw` 不过滤异常，`--parallel` 并行（≥3 个自动启用，逐任务捕获异常，缺依赖给出友好提示）
 - `status`：查看守护进程状态和监控任务列表
 
 ### `api/client.py` — Bilibili API 封装
 - 封装 `bilibili-api-python` 调用
 - 单例 `asyncio.Semaphore(1)` 保证全局序列化
 - 接口：`fetch_video_meta(bvid)`（标题/UP主/发布时间/时长/分区）、`fetch_record_data(bvid)`（统计：播放/点赞/投币/收藏/弹幕/评论/转发/排名）
+- `fetch_record_data` 连续 3 次失败后抛 `ValueError`，由调度器/`snap` 跳过本次写入，不再向库中写 `-1` 哨兵
 - `_parse_count()` 处理 `'4000+'`、`'1.2w'`、`'3.5K'` 等格式 → 整数
 - 参数校验：BV 号格式验证、URL 自动解析
 
@@ -142,7 +143,8 @@ CREATE INDEX idx_records_video_time ON records(video_id, timestamp);
 - 管理监控任务生命周期（添加/删除/暂停/恢复/更新）
 - 主循环：每 ~2s tick，检查各任务到期时间，到期则执行记录
 - `asyncio.Semaphore(1)` 保证所有网络请求串行
-- 状态管理：记录每个任务的下次执行时间、执行次数、错误计数
+- 状态管理：记录每个任务的下次执行时间、连续失败计数
+- 失败处理：获取失败跳过本次写入，按 60/120/240s… 指数退避重试（上限为任务间隔），成功后计数清零；意外异常同样推迟下次执行，避免空转
 - `_check_external_changes()` 每 15 ticks 或收到 SIGUSR1 时对比 DB 同步 active/interval 变更
 - 信号处理：SIGINT/SIGTERM 优雅退出
 
@@ -179,13 +181,15 @@ CREATE INDEX idx_records_video_time ON records(video_id, timestamp);
 - 内置热度权重 + 可外部 JSON 覆盖
 
 ### `daemon/daemon.py` — 守护进程
-- Linux：`os.fork()` + PID 文件
-- Windows：`pythonw.exe` + 隐藏窗口
-- 探活：PID 文件 + `os.kill(pid, 0)`
+- 仅支持 POSIX（Linux/Unix）；`SIGUSR1`/`SIGTERM` 信号机制在 Windows 上不可用
+- 启动：`subprocess.Popen` + `start_new_session`，PID 文件与日志位于数据目录（默认 cwd，`BILI_DATA_DIR` 覆盖），并兼容清理旧 `/tmp/bili_monitor.pid`
+- 探活：PID 文件 + `os.kill(pid, 0)`；Linux 上额外校验 `/proc/<pid>/cmdline` 包含 bili_monitor，防止 PID 复用误判
+- SIGTERM：优雅退出（取消调度任务并清理资源），2s 未退出则升级 SIGKILL；确认进程退出后才删除 PID 文件
 - SIGUSR1：通知调度器立即 reload DB 配置
+- 日志：启动时按大小轮转（5MB × 3 份备份）
 
 ### `config.py` — 配置
-- 默认值：间隔 900s，数据目录 `./bili_monitor.db`，图片目录 `./output/image/`
+- 默认值：最小间隔 60s、默认间隔 900s，数据库 `./bili_monitor.db`（数据目录为 cwd），图片目录 `./output/image/`
 - 环境变量 `BILI_DATA_DIR` 覆盖数据目录
 
 ## 运行模式
@@ -226,7 +230,7 @@ $ python -m bili_monitor status
 - **异步优先**：网络 I/O 用 async/await，DB 用 sync（stdlib sqlite3，足够快）
 - **异常处理**：网络错误/API 变更/BVID 不存在等，具体异常具体处理
 - **日志**：stdlib `logging`，按模块名区分 logger
-- **模块单职责**：每个文件不超过 300 行，超限时拆分
+- **模块单职责**：每个文件尽量不超过 300 行，超限时拆分；`cli.py`/`plots.py` 等长文件允许按功能分区维护（当前约 900/1190 行）
 - **无魔法数字**：常量在 `config.py` 或文件顶部定义
 - **import 顺序**：stdlib → third-party → 本地模块
 - **测试临时文件**：统一使用项目内 `test/tmp/` 目录，禁止在系统 `/tmp` 创建测试文件（`tempfile.mktemp`、`NamedTemporaryFile` 等需指定 `dir=test/tmp`）
@@ -243,7 +247,7 @@ $ python -m bili_monitor status
 | 进程 | `python -m bili_monitor` | 用户要求，src layout 原生支持 |
 | 登录 | 不支持 | 用户确认，公开 API 即可 |
 | 可视化 | 保存文件到 output/image/ | 可选依赖 (matplotlib)，7 张图表 (report 模式)，Agg 后端 |
-| 守护进程 | fork + PID file（首选 Linux） | 简单可靠 |
+| 守护进程 | subprocess + start_new_session + PID file（仅 POSIX） | 简单可靠，`SIGUSR1` 通知 |
 | 配置变更通知 | SIGUSR1 | CLI 直接 kill 发信号，零 IPC 依赖 |
 
 ## 开发流程

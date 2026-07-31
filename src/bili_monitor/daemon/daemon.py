@@ -16,33 +16,80 @@ from bili_monitor.db.database import Database
 
 logger = logging.getLogger("bili_monitor.daemon")
 
-PID_FILE = Path("/tmp") / "bili_monitor.pid"
-LOG_FILE = Path("/tmp") / "bili_monitor.log"
+LEGACY_PID_FILE = Path("/tmp") / "bili_monitor.pid"
+
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_KEEP = 3
+
+
+def _data_dir() -> Path:
+    """PID/日志与数据库放在同一数据目录，避免 /tmp 残留与跨目录误判。"""
+    return Settings.get_instance().db_path.parent
+
+
+def _pid_file() -> Path:
+    return _data_dir() / "bili_monitor.pid"
+
+
+def _log_file() -> Path:
+    return _data_dir() / "bili_monitor.log"
+
+
+def _rotate_log(log_path: Path) -> None:
+    """启动时按大小轮转日志（bili_monitor.log → .1 → .2 → .3）。"""
+    if not log_path.exists() or log_path.stat().st_size < LOG_MAX_BYTES:
+        return
+    for i in range(LOG_KEEP - 1, 0, -1):
+        src = Path(f"{log_path}.{i}")
+        dst = Path(f"{log_path}.{i + 1}")
+        if src.exists():
+            dst.unlink(missing_ok=True)
+            src.rename(dst)
+    Path(f"{log_path}.1").unlink(missing_ok=True)
+    log_path.rename(Path(f"{log_path}.1"))
 
 
 def _read_pid() -> Optional[int]:
-    if not PID_FILE.exists():
-        return None
-    try:
-        return int(PID_FILE.read_text().strip())
-    except (ValueError, OSError):
-        return None
+    for path in (_pid_file(), LEGACY_PID_FILE):
+        if not path.exists():
+            continue
+        try:
+            return int(path.read_text().strip())
+        except (ValueError, OSError):
+            continue
+    return None
 
 
 def _write_pid(pid: int) -> None:
-    PID_FILE.write_text(str(pid))
+    _pid_file().write_text(str(pid))
+    LEGACY_PID_FILE.unlink(missing_ok=True)
 
 
 def _remove_pid() -> None:
-    PID_FILE.unlink(missing_ok=True)
+    _pid_file().unlink(missing_ok=True)
+    LEGACY_PID_FILE.unlink(missing_ok=True)
 
 
-def _is_running(pid: int) -> bool:
+def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
     except OSError:
         return False
+
+
+def _is_running(pid: int) -> bool:
+    """校验进程存活且确实属于 bili_monitor，防止 PID 复用导致误判。"""
+    if not _alive(pid):
+        return False
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    if cmdline.exists():
+        try:
+            text = cmdline.read_text(errors="replace").replace("\0", " ")
+        except OSError:
+            return False
+        return "bili_monitor" in text
+    return True
 
 
 class DaemonManager:
@@ -71,13 +118,28 @@ class DaemonManager:
         pid = self.status()
         if not pid:
             return False
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            _remove_pid()
+            return True
         for _ in range(20):
             time.sleep(0.1)
-            if not _is_running(pid):
-                break
-        _remove_pid()
-        return True
+            if not _alive(pid):
+                _remove_pid()
+                return True
+        logger.warning("守护进程 %d 未在 2s 内退出，发送 SIGKILL", pid)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for _ in range(10):
+            time.sleep(0.1)
+            if not _alive(pid):
+                _remove_pid()
+                return True
+        logger.error("守护进程 %d 仍存活，PID 文件保留，请手动处理", pid)
+        return False
 
     def reload(self) -> bool:
         pid = self.status()
@@ -91,8 +153,15 @@ def _handle_sigusr1(signum: int, frame) -> None:
     request_reload()
 
 
+def _handle_sigterm(signum: int, frame) -> None:
+    """优雅退出：KeyboardInterrupt 会让 asyncio 取消任务并执行清理。"""
+    raise KeyboardInterrupt
+
+
 def _run_daemon() -> None:
-    log_fh = open(LOG_FILE, "a", buffering=1)
+    log_path = _log_file()
+    _rotate_log(log_path)
+    log_fh = open(log_path, "a", buffering=1)
     sys.stdout = log_fh
     sys.stderr = log_fh
 
@@ -103,13 +172,22 @@ def _run_daemon() -> None:
     )
 
     signal.signal(signal.SIGUSR1, _handle_sigusr1)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
 
     loop = None
     try:
         import asyncio
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(_daemon_main())
+        main_task = loop.create_task(_daemon_main())
+        try:
+            loop.run_until_complete(main_task)
+        except KeyboardInterrupt:
+            main_task.cancel()
+            try:
+                loop.run_until_complete(main_task)
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                pass
     finally:
         if loop:
             loop.close()

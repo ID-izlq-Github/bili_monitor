@@ -38,3 +38,6 @@ Thumbs.db
 test/__pycache__/
 test/tmp/*
 !test/tmp/.gitkeep
+
+# Database backups
+backups/
