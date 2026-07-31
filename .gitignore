@@ -31,8 +31,9 @@ env/
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs & runtime files
 *.log
+*.pid
 
 # Test artifacts (but not test code)
 test/__pycache__/
